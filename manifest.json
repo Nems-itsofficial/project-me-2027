@@ -1,0 +1,16 @@
+{
+  "name": "Project Me 2027 — Daily Ledger",
+  "short_name": "Project Me 2027",
+  "description": "Compassionate, offline-first ADHD-friendly daily checklist and A4 printable planner.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#161417",
+  "theme_color": "#161417",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'><rect width='192' height='192' rx='36' fill='%23161417'/><text x='50%' y='55%' dominant-baseline='middle' text-anchor='middle' font-size='108'>🕯️</text></svg>",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+# Never commit private personal planner backups or personal JSON files
+private-data/
+*.personal.json
+project-me-2027-backup-*.json
+.DS_Store
+Thumbs.db
