@@ -535,6 +535,13 @@
     .hidden { display: none !important; }
     .muted { color: var(--muted); font-size: 13px; }
     .tag { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--border-strong); color: var(--muted); }
+    .sync-pill { font-size: 12px !important; padding: 5px 9px !important; border-radius: 99px !important; display: inline-flex; align-items: center; gap: 5px; }
+    .sync-pill.ok { border-color: var(--moss); color: var(--text); background: var(--moss-soft); }
+    .sync-pill.busy { border-color: var(--accent); color: var(--accent-strong); background: var(--accent-soft); }
+    .sync-pill.warn { border-color: var(--amber); color: var(--text); background: var(--amber-soft); }
+    .sync-pill.err { border-color: var(--oxblood); color: var(--text); background: var(--oxblood-soft); }
+    .pw-row { display: flex; gap: 6px; align-items: center; }
+    .pw-row input { flex: 1; }
 
     /* =====================================================================
        SHARED A4 SHEET STYLING (ON-SCREEN PREVIEW + @MEDIA PRINT)
@@ -629,6 +636,7 @@
         <button data-tab="lists">Budget &amp; Lists</button>
         <button data-tab="conservatory" id="nav-conservatory">Conservatory</button>
         <button data-tab="settings">Settings</button>
+        <button id="sync-pill" class="sync-pill hidden" onclick="onSyncPillClick()" title="Encrypted Cloud Sync status">☁ Synced</button>
         <button id="btn-theme" title="Toggle Candlelit Dark / Aged Parchment">☀</button>
       </nav>
     </header>
@@ -949,34 +957,58 @@
     }
 
     /* =====================================================================
-       PERSISTENCE: INDEXEDDB + LOCALSTORAGE DUAL MIRROR
+       PERSISTENCE, FORWARD-SAFE MIGRATION & AES-256 ENCRYPTED GIST SYNC
+       Sync credentials are stored SEPARATELY from planner state so JSON
+       backups never contain tokens or passphrases.
        ===================================================================== */
     const STORAGE_KEY = "project_me_2027_state_v2";
+    const SYNC_CFG_KEY = "project_me_2027_sync_cfg_v1";
+    const SYNC_META_KEY = "project_me_2027_sync_meta_v1";
+    const GIST_FILENAME = "project-me-2027-encrypted.json";
     const DB_NAME = "ProjectMe2027DB";
-    let state = buildPublicShellState();
 
-    function idbSave(data) {
+    let state = buildPublicShellState();
+    let syncCfg = null; // { token, gistId, passphrase }
+    let syncMeta = { dirty: false, lastSyncedAt: null, status: "off", lastError: "" };
+    let pushTimer = null;
+    let syncBusy = false;
+    let lastVisCheck = 0;
+
+    function migrateState(loaded) {
+      const base = buildPublicShellState();
+      if (!loaded || typeof loaded !== "object" || !Array.isArray(loaded.days)) return base;
+      const merged = Object.assign({}, base, loaded);
+      merged.version = 2;
+      merged.labels = Object.assign({}, base.labels, loaded.labels || {});
+      merged.conservatory = Object.assign({}, base.conservatory, loaded.conservatory || {});
+      merged.mealPrep = Object.assign({}, base.mealPrep, loaded.mealPrep || {});
+      merged.updatedAt = typeof loaded.updatedAt === "number" ? loaded.updatedAt : Date.now();
+      return merged;
+    }
+
+    function idbPut(key, val) {
       if (!window.indexedDB) return;
       try {
         const req = indexedDB.open(DB_NAME, 1);
-        req.onupgradeneeded = (e) => { e.target.result.createObjectStore("kv"); };
+        req.onupgradeneeded = (e) => { if (!e.target.result.objectStoreNames.contains("kv")) e.target.result.createObjectStore("kv"); };
         req.onsuccess = (e) => {
           const db = e.target.result;
           const tx = db.transaction("kv", "readwrite");
-          tx.objectStore("kv").put(data, STORAGE_KEY);
+          if (val === null) tx.objectStore("kv").delete(key);
+          else tx.objectStore("kv").put(val, key);
         };
       } catch (_) {}
     }
 
-    function idbLoad(cb) {
+    function idbGet(key, cb) {
       if (!window.indexedDB) return cb(null);
       try {
         const req = indexedDB.open(DB_NAME, 1);
-        req.onupgradeneeded = (e) => { e.target.result.createObjectStore("kv"); };
+        req.onupgradeneeded = (e) => { if (!e.target.result.objectStoreNames.contains("kv")) e.target.result.createObjectStore("kv"); };
         req.onsuccess = (e) => {
           const db = e.target.result;
           const tx = db.transaction("kv", "readonly");
-          const getReq = tx.objectStore("kv").get(STORAGE_KEY);
+          const getReq = tx.objectStore("kv").get(key);
           getReq.onsuccess = () => cb(getReq.result || null);
           getReq.onerror = () => cb(null);
         };
@@ -984,25 +1016,458 @@
       } catch (_) { cb(null); }
     }
 
-    function saveState() {
+    function saveSyncCfg() {
+      try {
+        if (syncCfg) localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(syncCfg));
+        else localStorage.removeItem(SYNC_CFG_KEY);
+      } catch (_) {}
+      idbPut(SYNC_CFG_KEY, syncCfg);
+    }
+
+    function saveSyncMeta() {
+      try { localStorage.setItem(SYNC_META_KEY, JSON.stringify(syncMeta)); } catch (_) {}
+    }
+
+    function saveState(opts) {
+      const o = opts || {};
+      if (!o.fromRemote && !o.uiOnly) {
+        state.updatedAt = Date.now();
+      }
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
-      idbSave(state);
+      idbPut(STORAGE_KEY, state);
+      if (syncCfg && syncCfg.token && syncCfg.gistId && !o.fromRemote && !o.uiOnly && !o.skipSync) {
+        syncMeta.dirty = true;
+        saveSyncMeta();
+        scheduleAutoPush();
+      }
     }
 
     function loadState(done) {
+      try {
+        const rawMeta = localStorage.getItem(SYNC_META_KEY);
+        if (rawMeta) syncMeta = Object.assign(syncMeta, JSON.parse(rawMeta));
+      } catch (_) {}
+
+      const loadCfg = (next) => {
+        let cfg = null;
+        try {
+          const raw = localStorage.getItem(SYNC_CFG_KEY);
+          if (raw) cfg = JSON.parse(raw);
+        } catch (_) {}
+        if (cfg && cfg.token && cfg.gistId) { syncCfg = cfg; next(); }
+        else {
+          idbGet(SYNC_CFG_KEY, (fromDb) => {
+            if (fromDb && fromDb.token && fromDb.gistId) syncCfg = fromDb;
+            next();
+          });
+        }
+      };
+
       let loaded = null;
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) loaded = JSON.parse(raw);
       } catch (_) {}
       if (loaded && loaded.version === 2) {
-        state = loaded;
-        done();
+        state = migrateState(loaded);
+        loadCfg(done);
       } else {
-        idbLoad((fromDb) => {
-          if (fromDb && fromDb.version === 2) state = fromDb;
-          done();
+        idbGet(STORAGE_KEY, (fromDb) => {
+          if (fromDb && fromDb.version === 2) state = migrateState(fromDb);
+          loadCfg(done);
         });
+      }
+    }
+
+    /* ----- AES-256-GCM + PBKDF2 Web Crypto Helpers ----- */
+    function toB64(bytes) {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    function fromB64(str) {
+      const bin = atob(str);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function toB64Url(str) {
+      const bytes = new TextEncoder().encode(str);
+      return toB64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+
+    function fromB64Url(str) {
+      let s = str.replace(/-/g, "+").replace(/_/g, "/");
+      while (s.length % 4) s += "=";
+      return new TextDecoder().decode(fromB64(s));
+    }
+
+    async function deriveAesKey(passphrase, saltBytes) {
+      if (!window.crypto || !window.crypto.subtle) {
+        throw new Error("Encrypted sync requires HTTPS (use the GitHub Pages link).");
+      }
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: saltBytes, iterations: 150000, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    }
+
+    async function encryptState(obj, passphrase) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await deriveAesKey(passphrase, salt);
+      const plainBytes = new TextEncoder().encode(JSON.stringify(obj));
+      const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plainBytes);
+      return {
+        app: "project-me-2027",
+        enc: "AES-GCM-PBKDF2-v1",
+        updatedAt: obj.updatedAt || Date.now(),
+        salt: toB64(salt),
+        iv: toB64(iv),
+        ciphertext: toB64(new Uint8Array(cipherBuf))
+      };
+    }
+
+    async function decryptState(payload, passphrase) {
+      if (!payload || payload.enc !== "AES-GCM-PBKDF2-v1") {
+        throw new Error("Unrecognized encrypted payload.");
+      }
+      const salt = fromB64(payload.salt);
+      const iv = fromB64(payload.iv);
+      const cipher = fromB64(payload.ciphertext);
+      const key = await deriveAesKey(passphrase, salt);
+      try {
+        const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        return JSON.parse(new TextDecoder().decode(plainBuf));
+      } catch (_) {
+        throw new Error("Wrong encryption passphrase — could not decrypt Gist.");
+      }
+    }
+
+    /* ----- GitHub Secret Gist Sync Engine ----- */
+    function updateSyncPill(statusOverride) {
+      const pill = document.getElementById("sync-pill");
+      if (!pill) return;
+      if (!syncCfg || !syncCfg.token || !syncCfg.gistId) {
+        pill.classList.add("hidden");
+        return;
+      }
+      pill.classList.remove("hidden", "ok", "busy", "warn", "err");
+      const st = statusOverride || syncMeta.status || "synced";
+      if (!navigator.onLine) {
+        pill.classList.add("warn");
+        pill.textContent = "☁ Offline (saved)";
+        return;
+      }
+      if (st === "saving") { pill.classList.add("busy"); pill.textContent = "☁ Saving…"; }
+      else if (st === "syncing") { pill.classList.add("busy"); pill.textContent = "☁ Syncing…"; }
+      else if (st === "conflict") { pill.classList.add("warn"); pill.textContent = "☁ Review Sync"; }
+      else if (st === "error") { pill.classList.add("err"); pill.textContent = "☁ Sync paused"; }
+      else { pill.classList.add("ok"); pill.textContent = "☁ Synced"; }
+    }
+
+    window.onSyncPillClick = function() {
+      if (syncMeta.status === "conflict" || syncMeta.status === "error") {
+        switchTab("settings");
+      } else {
+        window.syncSmart(true);
+      }
+    };
+
+    function scheduleAutoPush() {
+      updateSyncPill("saving");
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => {
+        if (navigator.onLine) syncPush(false);
+        else updateSyncPill();
+      }, 1800);
+    }
+
+    async function ghGistFetch(url, opts) {
+      const res = await fetch(url, Object.assign({
+        headers: {
+          "Accept": "application/vnd.github+json",
+          "Authorization": "Bearer " + syncCfg.token,
+          "Content-Type": "application/json"
+        }
+      }, opts || {}));
+      if (!res.ok) {
+        const msg = res.status === 401 ? "Invalid or expired GitHub token." :
+          res.status === 404 ? "Secret Gist not found (check Gist ID & gist token scope)." :
+          `GitHub Sync error (HTTP ${res.status}).`;
+        throw new Error(msg);
+      }
+      return res.json();
+    }
+
+    async function fetchRemotePayload() {
+      const gist = await ghGistFetch(`https://api.github.com/gists/${encodeURIComponent(syncCfg.gistId)}`, { method: "GET" });
+      const file = gist.files && gist.files[GIST_FILENAME];
+      if (!file) return null;
+      let content = file.content;
+      if (file.truncated && file.raw_url) {
+        const r = await fetch(file.raw_url);
+        content = await r.text();
+      }
+      return JSON.parse(content);
+    }
+
+    async function syncPush(manualToast) {
+      if (!syncCfg || !syncCfg.token || !syncCfg.gistId || !syncCfg.passphrase) return;
+      if (!navigator.onLine) { updateSyncPill(); return; }
+      if (syncBusy) return;
+      syncBusy = true;
+      updateSyncPill("saving");
+      try {
+        const payload = await encryptState(state, syncCfg.passphrase);
+        await ghGistFetch(`https://api.github.com/gists/${encodeURIComponent(syncCfg.gistId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            files: { [GIST_FILENAME]: { content: JSON.stringify(payload) } }
+          })
+        });
+        syncMeta.dirty = false;
+        syncMeta.lastSyncedAt = Date.now();
+        syncMeta.status = "synced";
+        syncMeta.lastError = "";
+        saveSyncMeta();
+        updateSyncPill("synced");
+        if (manualToast) toast("☁ Encrypted sync saved to cloud.");
+        if (state.activeTab === "settings") renderSettings();
+      } catch (err) {
+        syncMeta.status = "error";
+        syncMeta.lastError = err.message || "Sync failed.";
+        saveSyncMeta();
+        updateSyncPill("error");
+        if (manualToast) toast(syncMeta.lastError);
+        if (state.activeTab === "settings") renderSettings();
+      } finally {
+        syncBusy = false;
+      }
+    }
+
+    async function syncPull(manualToast) {
+      if (!syncCfg || !syncCfg.token || !syncCfg.gistId || !syncCfg.passphrase) return;
+      if (!navigator.onLine) { updateSyncPill(); return; }
+      if (syncBusy) return;
+      syncBusy = true;
+      updateSyncPill("syncing");
+      try {
+        const payload = await fetchRemotePayload();
+        if (!payload) {
+          syncBusy = false;
+          await syncPush(manualToast);
+          return;
+        }
+        const decrypted = await decryptState(payload, syncCfg.passphrase);
+        decrypted.isPublicShell = false;
+        state = migrateState(decrypted);
+        state.updatedAt = payload.updatedAt || state.updatedAt || Date.now();
+        saveState({ fromRemote: true });
+        syncMeta.dirty = false;
+        syncMeta.lastSyncedAt = Date.now();
+        syncMeta.status = "synced";
+        syncMeta.lastError = "";
+        saveSyncMeta();
+        updateSyncPill("synced");
+        renderActiveTab();
+        if (manualToast) toast("☁ Latest encrypted plan loaded.");
+      } catch (err) {
+        syncMeta.status = "error";
+        syncMeta.lastError = err.message || "Pull failed.";
+        saveSyncMeta();
+        updateSyncPill("error");
+        if (manualToast) toast(syncMeta.lastError);
+        if (state.activeTab === "settings") renderSettings();
+      } finally {
+        syncBusy = false;
+      }
+    }
+
+    window.syncSmart = async function(manualToast) {
+      if (!syncCfg || !syncCfg.token || !syncCfg.gistId || !syncCfg.passphrase) return;
+      if (!navigator.onLine) { updateSyncPill(); if (manualToast) toast("Offline — edits are safely stored locally."); return; }
+      if (syncBusy) return;
+      syncBusy = true;
+      updateSyncPill("syncing");
+      try {
+        const remote = await fetchRemotePayload();
+        const localTs = state.updatedAt || 0;
+        const remoteTs = remote && remote.updatedAt ? remote.updatedAt : 0;
+
+        if (!remote) {
+          syncBusy = false;
+          await syncPush(manualToast);
+          return;
+        }
+
+        if (state.isPublicShell && remoteTs > 0) {
+          const dec = await decryptState(remote, syncCfg.passphrase);
+          dec.isPublicShell = false;
+          state = migrateState(dec);
+          state.updatedAt = remoteTs;
+          saveState({ fromRemote: true });
+          syncMeta.dirty = false;
+          syncMeta.lastSyncedAt = Date.now();
+          syncMeta.status = "synced";
+          syncMeta.lastError = "";
+          saveSyncMeta();
+          updateSyncPill("synced");
+          renderActiveTab();
+          if (manualToast) toast("☁ Synced from cloud!");
+        } else if (syncMeta.dirty) {
+          if (remoteTs > (syncMeta.lastSyncedAt || 0) + 4000 && remoteTs > localTs + 4000) {
+            syncMeta.status = "conflict";
+            syncMeta.lastError = "Both this device and another device changed offline. Pick Pull or Push below.";
+            saveSyncMeta();
+            updateSyncPill("conflict");
+            toast("☁ Another device also has updates — open Settings to choose Pull or Push.");
+            if (state.activeTab === "settings") renderSettings();
+          } else {
+            syncBusy = false;
+            await syncPush(manualToast);
+            return;
+          }
+        } else if (remoteTs > localTs + 1000) {
+          const dec = await decryptState(remote, syncCfg.passphrase);
+          dec.isPublicShell = false;
+          state = migrateState(dec);
+          state.updatedAt = remoteTs;
+          saveState({ fromRemote: true });
+          syncMeta.lastSyncedAt = Date.now();
+          syncMeta.status = "synced";
+          syncMeta.lastError = "";
+          saveSyncMeta();
+          updateSyncPill("synced");
+          renderActiveTab();
+          if (manualToast) toast("☁ Updated from your other device!");
+        } else {
+          syncMeta.lastSyncedAt = Date.now();
+          syncMeta.status = "synced";
+          syncMeta.lastError = "";
+          saveSyncMeta();
+          updateSyncPill("synced");
+          if (manualToast) toast("☁ Already up to date.");
+        }
+      } catch (err) {
+        syncMeta.status = "error";
+        syncMeta.lastError = err.message || "Sync check failed.";
+        saveSyncMeta();
+        updateSyncPill("error");
+        if (manualToast) toast(syncMeta.lastError);
+        if (state.activeTab === "settings") renderSettings();
+      } finally {
+        syncBusy = false;
+      }
+    };
+
+    window.setupEncryptedSync = async function() {
+      const token = (document.getElementById("sync-token-in").value || "").trim();
+      const passphrase = (document.getElementById("sync-pass-in").value || "").trim();
+      const existingId = (document.getElementById("sync-gist-in").value || "").trim();
+      if (!token) { toast("Please paste your GitHub Gist-only token."); return; }
+      if (passphrase.length < 4) { toast("Please choose a passphrase (at least 4 characters)."); return; }
+
+      const btn = document.getElementById("btn-connect-sync");
+      if (btn) { btn.disabled = true; btn.textContent = "Connecting…"; }
+      syncCfg = { token, gistId: existingId, passphrase };
+
+      try {
+        if (!existingId) {
+          const payload = await encryptState(state, passphrase);
+          const created = await ghGistFetch("https://api.github.com/gists", {
+            method: "POST",
+            body: JSON.stringify({
+              description: "Project Me 2027 — Encrypted Private Sync",
+              public: false,
+              files: { [GIST_FILENAME]: { content: JSON.stringify(payload) } }
+            })
+          });
+          syncCfg.gistId = created.id;
+          saveSyncCfg();
+          syncMeta = { dirty: false, lastSyncedAt: Date.now(), status: "synced", lastError: "" };
+          saveSyncMeta();
+          updateSyncPill("synced");
+          renderSettings();
+          toast("🔒 Encrypted Secret Gist created & synced!");
+        } else {
+          saveSyncCfg();
+          syncMeta = { dirty: false, lastSyncedAt: null, status: "syncing", lastError: "" };
+          saveSyncMeta();
+          await syncPull(true);
+          renderSettings();
+        }
+      } catch (err) {
+        syncCfg = null;
+        saveSyncCfg();
+        updateSyncPill();
+        toast(err.message || "Could not connect encrypted sync.");
+        if (btn) { btn.disabled = false; btn.textContent = "🔒 Create / Connect Encrypted Sync"; }
+      }
+    };
+
+    window.forcePushSync = function() { syncPush(true); };
+    window.forcePullSync = function() { syncPull(true); };
+
+    window.disconnectSync = function() {
+      if (!confirm("Disconnect cloud sync on this device? Your local data stays safe, and your encrypted Gist remains untouched on GitHub.")) return;
+      clearTimeout(pushTimer);
+      syncCfg = null;
+      syncMeta = { dirty: false, lastSyncedAt: null, status: "off", lastError: "" };
+      saveSyncCfg();
+      saveSyncMeta();
+      updateSyncPill();
+      renderSettings();
+      toast("Sync disconnected on this device.");
+    };
+
+    window.copyPairingLink = async function() {
+      if (!syncCfg || !syncCfg.token || !syncCfg.gistId || !syncCfg.passphrase) return;
+      const blob = toB64Url(JSON.stringify({ t: syncCfg.token, g: syncCfg.gistId, p: syncCfg.passphrase }));
+      const base = location.origin && location.origin !== "null"
+        ? (location.origin + location.pathname)
+        : "https://nems-itsofficial.github.io/project-me-2027/";
+      const url = base + "#pair=" + blob;
+      const box = document.getElementById("pairing-link-box");
+      if (box) { box.value = url; box.classList.remove("hidden"); box.select(); }
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("🔗 Private pairing link copied! Send privately & open on phone/laptop.");
+      } catch (_) {
+        toast("Pairing link ready below — copy & send privately.");
+      }
+    };
+
+    window.togglePwVis = function(id) {
+      const el = document.getElementById(id);
+      if (el) el.type = el.type === "password" ? "text" : "password";
+    };
+
+    async function handlePairingHash() {
+      if (!location.hash || !location.hash.startsWith("#pair=")) return false;
+      const raw = location.hash.slice(6);
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
+      try {
+        const parsed = JSON.parse(fromB64Url(raw));
+        if (!parsed || !parsed.t || !parsed.g || !parsed.p) throw new Error("Invalid pairing link.");
+        syncCfg = { token: parsed.t, gistId: parsed.g, passphrase: parsed.p };
+        saveSyncCfg();
+        syncMeta = { dirty: false, lastSyncedAt: null, status: "syncing", lastError: "" };
+        saveSyncMeta();
+        updateSyncPill("syncing");
+        await syncPull(false);
+        toast("🕯️ Device paired & encrypted sync active!");
+        return true;
+      } catch (err) {
+        toast(err.message || "Could not read pairing link.");
+        return false;
       }
     }
 
@@ -1166,7 +1631,7 @@
     function switchTab(tab) {
       if (tab === "conservatory" && state.hideConservatory) tab = "today";
       state.activeTab = tab;
-      saveState();
+      saveState({ uiOnly: true });
       document.querySelectorAll("#main-nav button[data-tab]").forEach(btn => {
         btn.classList.toggle("active", btn.dataset.tab === tab);
       });
@@ -1677,7 +2142,74 @@
     function renderSettings() {
       const container = document.getElementById("tab-settings");
       const notes = state.healthNotes || [];
+      const isPaired = !!(syncCfg && syncCfg.token && syncCfg.gistId);
+      const lastSyncText = syncMeta.lastSyncedAt ? new Date(syncMeta.lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Not yet";
+      const maskedGist = isPaired ? (syncCfg.gistId.slice(0, 6) + "…" + syncCfg.gistId.slice(-4)) : "";
+
+      const syncCardHtml = isPaired ? `
+        <div class="card" style="border-color:var(--accent);">
+          <div class="card-header">
+            <div>
+              <h3>🔒 Encrypted Laptop ↔ Phone Sync (Active)</h3>
+              <div class="muted">AES-256-GCM end-to-end encrypted · Secret Gist <code>${esc(maskedGist)}</code> · Last synced: <strong>${esc(lastSyncText)}</strong></div>
+            </div>
+            <span class="tag" style="border-color:var(--moss); color:var(--text);">\$0 Forever</span>
+          </div>
+          ${syncMeta.lastError ? `<div class="banner compassion"><span><strong>Sync note:</strong> ${esc(syncMeta.lastError)}</span></div>` : ""}
+          <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <button class="primary" onclick="copyPairingLink()">🔗 Copy Private Pairing Link (for Phone / Laptop)</button>
+            <button onclick="syncSmart(true)">↻ Sync Now</button>
+            <button onclick="forcePullSync()">⬇ Pull from Cloud</button>
+            <button onclick="forcePushSync()">⬆ Push This Device</button>
+            <button onclick="disconnectSync()" style="color:var(--oxblood);">Disconnect</button>
+          </div>
+          <input type="text" id="pairing-link-box" class="hidden" readonly onclick="this.select()" style="margin-bottom:6px; font-size:12px;" />
+          <div class="muted" style="font-size:12px;">Open the pairing link once on your phone or laptop — the address bar automatically cleans itself back to the normal URL, and future edits sync quietly in the background.</div>
+        </div>
+      ` : `
+        <div class="card" style="border-color:var(--accent);">
+          <div class="card-header">
+            <div>
+              <h3>🔒 Encrypted Laptop ↔ Phone Sync (Optional · \$0 Forever)</h3>
+              <div class="muted">Syncs automatically via a secret GitHub Gist encrypted in your browser with AES-256-GCM before upload. Zero servers; never pauses.</div>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>GitHub Classic Token (ONLY <code>gist</code> scope ticked)</label>
+              <div class="pw-row">
+                <input type="password" id="sync-token-in" placeholder="ghp_..." autocomplete="off" />
+                <button type="button" class="sm" onclick="togglePwVis('sync-token-in')">👁</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Encryption Passphrase (saved locally, included in pairing link)</label>
+              <div class="pw-row">
+                <input type="password" id="sync-pass-in" placeholder="Choose a secret passphrase..." autocomplete="off" />
+                <button type="button" class="sm" onclick="togglePwVis('sync-pass-in')">👁</button>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label>Existing Secret Gist ID (optional — leave blank to create a new secret Gist automatically)</label>
+            <input type="text" id="sync-gist-in" placeholder="Leave blank on first setup" autocomplete="off" />
+          </div>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;">
+            <button class="primary" id="btn-connect-sync" onclick="setupEncryptedSync()">🔒 Create / Connect Encrypted Sync</button>
+            <details>
+              <summary class="muted" style="cursor:pointer;">How to get a free Gist-only token (30 sec)</summary>
+              <div class="muted" style="margin-top:6px; max-width:520px; font-size:12.5px;">
+                1. Go to <strong>github.com/settings/tokens</strong> → <em>Generate new token (classic)</em>.<br/>
+                2. Name it <code>project-me-sync</code>, set Expiration to <em>No expiration</em>.<br/>
+                3. Tick <strong>ONLY <code>gist</code></strong> (leave every repo/account box unchecked) → Generate &amp; paste above.
+              </div>
+            </details>
+          </div>
+        </div>
+      `;
+
       container.innerHTML = `
+        ${syncCardHtml}
         <div class="grid-2">
           <div class="card">
             <div class="card-header"><h3>Appearance &amp; Comfort</h3></div>
@@ -1738,7 +2270,7 @@
     /* =====================================================================
        STATE ACTIONS
        ===================================================================== */
-    window.selectDay = function(id) { state.activeDayId = id; saveState(); renderActiveTab(); };
+    window.selectDay = function(id) { state.activeDayId = id; saveState({ uiOnly: true }); renderActiveTab(); };
     window.switchTab = switchTab;
     window.setEnergy = function(dayId, level) { getDay(dayId).energy = level; saveState(); renderToday(); };
 
@@ -1993,7 +2525,7 @@
           const parsed = JSON.parse(reader.result);
           if (!parsed || !Array.isArray(parsed.days)) throw new Error("Invalid file");
           parsed.isPublicShell = false;
-          state = parsed;
+          state = migrateState(parsed);
           saveState();
           switchTab("today");
           toast("🕯️ Personal plan loaded & saved privately in your browser!");
@@ -2025,7 +2557,7 @@
     window.resetToDefaults = function() {
       if (!confirm("Clear local browser data and return to the blank public shell? (Download a backup first if you want to keep your edits.)")) return;
       state = buildPublicShellState();
-      saveState(); switchTab("today"); toast("Local data cleared.");
+      saveState({ skipSync: true }); switchTab("today"); toast("Local data cleared.");
     };
 
     /* =====================================================================
@@ -2213,7 +2745,23 @@
       navigator.serviceWorker.register("sw.js").catch(() => {});
     }
 
-    loadState(() => switchTab(state.activeTab || "today"));
+    window.addEventListener("online", () => { updateSyncPill(); if (syncCfg) window.syncSmart(false); });
+    window.addEventListener("offline", () => updateSyncPill());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && syncCfg && Date.now() - lastVisCheck > 8000) {
+        lastVisCheck = Date.now();
+        window.syncSmart(false);
+      }
+    });
+
+    loadState(async () => {
+      updateSyncPill();
+      const pairedNow = await handlePairingHash();
+      switchTab(state.activeTab || "today");
+      if (!pairedNow && syncCfg && navigator.onLine) {
+        window.syncSmart(false);
+      }
+    });
   })();
   </script>
 </body>
