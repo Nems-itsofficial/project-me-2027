@@ -1,4 +1,4 @@
-const CACHE = "project-me-2027-v3";
+const CACHE = "project-me-2027-v4";
 const ASSETS = ["./", "./index.html", "./manifest.json"];
 
 self.addEventListener("install", (event) => {

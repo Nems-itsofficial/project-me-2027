@@ -642,6 +642,7 @@
     </header>
 
     <input type="file" id="global-import-file" accept=".json" class="hidden" onchange="importBackup(event)" />
+    <input type="file" id="routines-only-import-file" accept=".json" class="hidden" onchange="importRoutinesOnly(event)" />
 
     <div id="welcome-import-slot"></div>
     <div id="epigraph-bar" class="epigraph"></div>
@@ -2238,6 +2239,7 @@
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
               <button class="primary" onclick="exportBackup()">⬇ Download Backup (.json)</button>
               <button onclick="document.getElementById('global-import-file').click()">📂 Load / Restore (.json)</button>
+              <button onclick="document.getElementById('routines-only-import-file').click()" title="Updates daily checklists &amp; meal prep without touching your Conservatory, prices, wishlist, rooms, or health notes">🔄 Update Routines Only (.json)</button>
             </div>
             <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;" />
             <div style="display:flex; flex-wrap:wrap; gap:8px;">
@@ -2539,6 +2541,45 @@
     window.importBackup = function(ev) {
       const file = ev.target.files[0];
       if (file) readBackupFile(file);
+      ev.target.value = "";
+    };
+
+    window.importRoutinesOnly = function(ev) {
+      const file = ev.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(reader.result);
+          if (!parsed || !Array.isArray(parsed.days)) throw new Error("Invalid file");
+          const existingById = {};
+          (state.days || []).forEach(d => { existingById[d.id] = d; });
+          state.days = parsed.days.map(nd => {
+            const old = existingById[nd.id];
+            if (!old) return nd;
+            const copy = JSON.parse(JSON.stringify(nd));
+            if (old.tinyWin && String(old.tinyWin).trim()) copy.tinyWin = old.tinyWin;
+            if (old.sealed) copy.sealed = true;
+            if (old.journal && (old.journal.well || old.journal.hard || old.journal.grateful || old.journal.tomorrow)) {
+              copy.journal = Object.assign({}, copy.journal || {}, old.journal);
+            }
+            return copy;
+          });
+          if (parsed.mealPrep && typeof parsed.mealPrep === "object") {
+            state.mealPrep = JSON.parse(JSON.stringify(parsed.mealPrep));
+          }
+          if (parsed.labels && typeof parsed.labels === "object") {
+            state.labels = Object.assign({}, state.labels || {}, parsed.labels);
+          }
+          state.isPublicShell = false;
+          saveState();
+          switchTab("today");
+          toast("🔄 Daily routines updated — your notes, prices & Conservatory stayed safe!");
+        } catch (_) {
+          toast("Could not read that JSON file.");
+        }
+      };
+      reader.readAsText(file);
       ev.target.value = "";
     };
 
